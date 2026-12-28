@@ -12,3 +12,4 @@ pub mod agent_core;
 pub mod service_runner;
 pub mod setup_ui;
 pub mod agent_ws;
+pub mod os_info;

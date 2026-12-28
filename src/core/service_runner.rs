@@ -50,6 +50,14 @@ pub async fn run_agent_until_stopped(running: Arc<AtomicBool>) {
         return;
     }
 
+    // Best-effort OS scan & report for UI badge/inventory
+    let os_url = creds.server_url.clone();
+    let os_agent_id = creds.agent_id;
+    let os_token = agent.token.clone();
+    tokio::spawn(async move {
+        crate::core::os_info::report_os_info(&os_url, os_agent_id, &os_token).await;
+    });
+
     // Spawn heartbeat worker
     let hb_running = running.clone();
     let hb_comm = comm.clone();
