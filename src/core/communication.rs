@@ -209,6 +209,25 @@ impl ServerCommunicator {
         Ok(())
     }
 
+    /// Post detailed web browsing / block / upload / download event
+    pub async fn send_web_history_detailed(
+        &self,
+        token: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/web-history-detailed", self.base_url);
+        let resp = self.client.post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .json(payload)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            FileLogger::warn(&format!("Failed to post web history: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
     /// Post application usage telemetry report
     pub async fn send_app_usage(
         &self,

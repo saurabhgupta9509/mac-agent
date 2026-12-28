@@ -155,11 +155,23 @@ impl WebProtectionModule {
             self.blocked_domains_cache.clear();
         }
 
-    // 2. Handle Partial Access / Monitoring
+        // 2. Handle Partial Access / Monitoring & sync web_policy_cache.json for browser extensions
         if partial_active {
+            let mut sites = policy_engine.get_explicit_block_list(POLICY_WEB_PARTIAL_ACCESS);
             let data: WebPolicyData = policy_engine.get_policy_json_data(POLICY_WEB_PARTIAL_ACCESS);
-            self.partial_sites_cache = data.partial_access_sites.into_iter().collect();
+            sites.extend(data.partial_access_sites);
+            self.partial_sites_cache = sites.into_iter().collect();
+        } else if !self.partial_sites_cache.is_empty() {
+            self.partial_sites_cache.clear();
         }
+
+        crate::core::native_messaging::save_cached_web_policy(
+            &crate::core::native_messaging::CachedWebPolicy {
+                blocked_domains: self.blocked_domains_cache.iter().cloned().collect(),
+                partial_access_domains: self.partial_sites_cache.iter().cloned().collect(),
+                monitor_enabled: _monitor_active,
+            },
+        );
 
         // Never redirect system traffic to a non-existent port (8888).
         // Ensure system proxy remains disabled so Safari and system internet are never broken.

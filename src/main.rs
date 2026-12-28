@@ -21,8 +21,13 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
 
-    if args.iter().any(|arg| arg.starts_with("chrome-extension://") || arg.starts_with("edge-extension://") || arg == "--native-host") {
-        FileLogger::info("Native messaging host invoked by browser");
+    if args.iter().any(|arg| {
+        arg.starts_with("chrome-extension://")
+            || arg.starts_with("edge-extension://")
+            || arg.starts_with("safari-web-extension://")
+            || arg == "--native-host"
+    }) {
+        dlp_agent_mac::core::native_messaging::run_native_messaging_host();
         return;
     } else if args.contains(&"--ui-helper".to_string()) {
         // User-session mode: launched by LaunchAgent

@@ -6,6 +6,10 @@
     'use strict';
 
     function showDlpBlock(reason) {
+        try {
+            window.postMessage({ source: 'DLP_INJECT', reason: reason }, '*');
+        } catch (_) {}
+
         const existing = document.getElementById('dlp-block-overlay');
         if (existing) return;
 
