@@ -38,6 +38,28 @@ pub struct PolicyResponse {
     pub timestamp: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEventDTO {
+    pub operation: String,
+    pub file_path: String,
+    pub file_extension: String,
+    pub file_size: u64,
+    pub process_name: String,
+    pub process_id: u32,
+    pub user_id: String,
+    pub timestamp: Option<String>,
+    pub blocked: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEventRequest {
+    pub agent_id: u64,
+    pub events: Vec<FileEventDTO>,
+}
+
 #[derive(Clone)]
 pub struct ServerCommunicator {
     pub base_url: String,
@@ -224,6 +246,76 @@ impl ServerCommunicator {
 
         if !resp.status().is_success() {
             FileLogger::warn(&format!("Failed to post web history: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Fetch granular file policies from backend (matches Linux agent structure)
+    pub async fn get_file_policies(
+        &self,
+        agent_id: u64,
+        token: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        let url_query = format!("{}/api/agent/file-policies?agentId={}", self.base_url, agent_id);
+        let url_path = format!("{}/api/agent/file-policies/{}", self.base_url, agent_id);
+        let auth_header = format!("Bearer {}", token.trim_start_matches("Bearer "));
+
+        for (i, url) in [url_query, url_path].iter().enumerate() {
+            let resp = self.client.get(url).header("Authorization", &auth_header).send().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+
+            if status.is_success() {
+                if let Ok(api_resp) = serde_json::from_str::<ApiResponse<std::collections::HashMap<String, Vec<String>>>>(&text) {
+                    if api_resp.success {
+                        return Ok(api_resp.data.unwrap_or_default());
+                    }
+                }
+                break;
+            } else if status.as_u16() == 404 && i == 0 {
+                continue;
+            } else {
+                break;
+            }
+        }
+        Ok(std::collections::HashMap::new())
+    }
+
+    /// Post file events batch to backend and send FILE_VIOLATION alert for blocked events
+    pub async fn send_file_events(
+        &self,
+        request: &FileEventRequest,
+        token: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/file-events", self.base_url);
+        let auth_header = format!("Bearer {}", token.trim_start_matches("Bearer "));
+
+        for event in &request.events {
+            if event.blocked {
+                let alert_data = serde_json::json!({
+                    "agentId": request.agent_id,
+                    "agentHostname": whoami::devicename(),
+                    "alertType": "FILE_VIOLATION",
+                    "description": format!("File Violation Blocked: {}", event.operation),
+                    "deviceInfo": format!("Process: {} (PID: {}) | User: {}", event.process_name, event.process_id, event.user_id),
+                    "fileDetails": format!("Path: {} | Reason: {}", event.file_path, event.reason.as_deref().unwrap_or("N/A")),
+                    "severity": "HIGH",
+                    "actionTaken": "BLOCKED",
+                    "timestamp": event.timestamp.as_deref().unwrap_or(&chrono::Utc::now().to_rfc3339()).to_string(),
+                });
+                let _ = self.send_alert(request.agent_id, token, &alert_data).await;
+            }
+        }
+
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", auth_header)
+            .json(request)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            FileLogger::warn(&format!("Failed to post file events: HTTP {}", resp.status()));
         }
         Ok(())
     }
