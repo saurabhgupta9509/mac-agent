@@ -212,11 +212,11 @@ impl ServerCommunicator {
     /// Post application usage telemetry report
     pub async fn send_app_usage(
         &self,
-        _agent_id: u64,
+        agent_id: u64,
         token: &str,
         payload: &crate::protection_modules::app_usage::app_usage_module::AppUsageData,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let url = format!("{}/api/agent/app-usage", self.base_url);
+        let url = format!("{}/api/agent/app-usage/{}", self.base_url, agent_id);
         let resp = self.client.post(&url)
             .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
             .json(payload)
@@ -224,7 +224,9 @@ impl ServerCommunicator {
             .await?;
 
         if !resp.status().is_success() {
-            FileLogger::warn(&format!("Failed to post app usage: HTTP {}", resp.status()));
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            FileLogger::warn(&format!("Failed to post app usage ({}): HTTP {} - {}", url, status, body));
         }
         Ok(())
     }

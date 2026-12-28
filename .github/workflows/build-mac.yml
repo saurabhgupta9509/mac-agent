@@ -2,7 +2,7 @@ name: Build macOS DLP Agent Installer
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, feat/app-usage-v2 ]
   workflow_dispatch: # Allows manual trigger from GitHub Actions UI
 
 jobs:
@@ -18,6 +18,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run Unit & Simulation Tests
+        run: |
+          cargo test
 
       - name: Make Scripts Executable
         run: |

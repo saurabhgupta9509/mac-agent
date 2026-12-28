@@ -22,11 +22,15 @@ use crate::policy::policy_engine::PolicyEngine;
 use crate::policy::policy_constants::*;
 use crate::protection_modules::ProtectionModule;
 
-// Fast 30-second reporting interval (instead of 300s / 5 minutes)
-const FAST_REPORT_INTERVAL_SECS: f64 = 30.0;
-const IDLE_THRESHOLD_SECS: f64       = 60.0;
-const MIN_APP_TIME_SECS: f64         = 1.0;
-const IPC_FILE: &str                 = "/Library/Application Support/DLPAgent/current_app.txt";
+// Debounced event-driven reporting:
+// - App switch must persist for 2s (prevents Cmd+Tab flicker noise)
+// - Sends immediately on confirmed app switch / Idle / Locked
+// - Sends keepalive every 30s on same app so backend extends wall-clock session without creating duplicates
+const SAME_APP_HEARTBEAT_SECS: f64 = 30.0;
+const SWITCH_DEBOUNCE_SECS: f64    = 2.0;
+const IDLE_THRESHOLD_SECS: f64     = 60.0;
+const MIN_APP_TIME_SECS: f64       = 2.0;
+const IPC_FILE: &str               = "/Library/Application Support/DLPAgent/current_app.txt";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUsageData {
@@ -43,7 +47,6 @@ pub struct AppUsageData {
 
 #[derive(Debug)]
 struct AppSession {
-    start_time: f64,
     total_time: f64,
     session_count: u32,
 }
@@ -51,9 +54,10 @@ struct AppSession {
 pub struct AppUsageModule {
     current_app: Option<String>,
     app_start_time: Option<f64>,
+    pending_app: Option<String>,
+    pending_since: f64,
     app_sessions: HashMap<String, AppSession>,
     last_report_time: f64,
-    has_unsent_data: bool,
     idle: bool,
 }
 
@@ -62,9 +66,10 @@ impl AppUsageModule {
         AppUsageModule {
             current_app: None,
             app_start_time: None,
+            pending_app: None,
+            pending_since: 0.0,
             app_sessions: HashMap::new(),
-            last_report_time: current_time_secs(),
-            has_unsent_data: false,
+            last_report_time: 0.0,
             idle: false,
         }
     }
@@ -76,6 +81,12 @@ impl AppUsageModule {
         agent_id: u64,
         token: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        // When App Usage v2 is enabled, completely disable the legacy daemon osascript tracker
+        // so only the LaunchAgent v2 tracker owns App Usage tracking and reporting.
+        if crate::protection_modules::app_usage::v2_tracker::is_app_usage_v2_enabled() {
+            return Ok(());
+        }
+
         if !policy_engine.is_policy_active(POLICY_APP_USAGE_MONITOR) {
             return Ok(());
         }
@@ -84,46 +95,79 @@ impl AppUsageModule {
         let idle_secs = get_idle_time_secs();
         self.idle = idle_secs > IDLE_THRESHOLD_SECS;
 
-        let active_app = if self.idle {
+        let raw_app = get_frontmost_app();
+        let detected_app = if raw_app.eq_ignore_ascii_case("loginwindow") || raw_app.eq_ignore_ascii_case("ScreenSaverEngine") {
+            "Locked".to_string()
+        } else if self.idle {
             "Idle".to_string()
+        } else if is_transient_system_ui(&raw_app) {
+            // Keep tracking the previous real app instead of creating noise for Dock/Spotlight/NotificationCenter
+            self.current_app.clone().unwrap_or(raw_app)
         } else {
-            get_frontmost_app()
+            raw_app
         };
 
         // Write IPC state for user UI
         let _ = std::fs::create_dir_all("/Library/Application Support/DLPAgent");
-        let _ = std::fs::write(IPC_FILE, &active_app);
+        let _ = std::fs::write(IPC_FILE, &detected_app);
 
-        // EVENT-DRIVEN SESSION CLOSE: User switched application
-        if Some(&active_app) != self.current_app.as_ref() {
-            if let (Some(prev_app), Some(start)) = (self.current_app.take(), self.app_start_time.take()) {
-                let duration = now - start;
-                if duration >= MIN_APP_TIME_SECS {
-                    let entry = self.app_sessions.entry(prev_app.clone()).or_insert(AppSession {
-                        start_time: start,
-                        total_time: 0.0,
-                        session_count: 0,
-                    });
-                    entry.total_time += duration;
-                    entry.session_count += 1;
-                    self.has_unsent_data = true;
-                    info!("[AppUsage] App switched from '{}' (session: {:.1}s) to '{}'", prev_app, duration, active_app);
+        let mut confirmed_switch = false;
+
+        match &self.current_app {
+            None => {
+                // First observation: start immediately
+                self.current_app = Some(detected_app.clone());
+                self.app_start_time = Some(now);
+                self.pending_app = None;
+                confirmed_switch = true;
+            }
+            Some(curr) if curr == &detected_app => {
+                // Same app remains active — clear any transient pending switch
+                self.pending_app = None;
+            }
+            Some(curr) => {
+                // Different app detected: debounce for SWITCH_DEBOUNCE_SECS (except Idle/Locked which apply immediately)
+                let immediate = detected_app == "Idle" || detected_app == "Locked";
+                if immediate {
+                    self.commit_app_switch(curr.clone(), detected_app.clone(), now);
+                    confirmed_switch = true;
+                } else if self.pending_app.as_ref() == Some(&detected_app) {
+                    if now - self.pending_since >= SWITCH_DEBOUNCE_SECS {
+                        self.commit_app_switch(curr.clone(), detected_app.clone(), self.pending_since);
+                        self.pending_app = None;
+                        confirmed_switch = true;
+                    }
+                } else {
+                    self.pending_app = Some(detected_app);
+                    self.pending_since = now;
                 }
             }
-            self.current_app = Some(active_app.clone());
-            self.app_start_time = Some(now);
         }
 
-        // FAST REPORTING: Sync every 30 seconds if we have active data
-        if (now - self.last_report_time >= FAST_REPORT_INTERVAL_SECS && self.has_unsent_data)
-            || (now - self.last_report_time >= 60.0)
-        {
-            self.send_usage_report(communicator, agent_id, token).await?;
+        // Send immediately on confirmed switch, or every 30s keepalive for the current active session
+        if confirmed_switch || (now - self.last_report_time >= SAME_APP_HEARTBEAT_SECS) {
+            self.send_usage_report(communicator, agent_id, token, now).await?;
             self.last_report_time = now;
-            self.has_unsent_data = false;
         }
 
         Ok(())
+    }
+
+    fn commit_app_switch(&mut self, prev_app: String, next_app: String, switch_time: f64) {
+        if let Some(start) = self.app_start_time {
+            let duration = (switch_time - start).max(0.0);
+            if duration >= MIN_APP_TIME_SECS && prev_app != "Idle" && prev_app != "Locked" {
+                let entry = self.app_sessions.entry(prev_app.clone()).or_insert(AppSession {
+                    total_time: 0.0,
+                    session_count: 0,
+                });
+                entry.total_time += duration;
+                entry.session_count += 1;
+                info!("[AppUsage] App switched '{}' ({:.1}s) -> '{}'", prev_app, duration, next_app);
+            }
+        }
+        self.current_app = Some(next_app);
+        self.app_start_time = Some(switch_time);
     }
 
     async fn send_usage_report(
@@ -131,24 +175,15 @@ impl AppUsageModule {
         communicator: &ServerCommunicator,
         agent_id: u64,
         token: &str,
+        now: f64,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Accumulate active session duration for current running app
-        let now = current_time_secs();
-        if let (Some(ref curr), Some(start)) = (&self.current_app, self.app_start_time) {
-            let active_dur = now - start;
-            if active_dur > 0.0 {
-                let entry = self.app_sessions.entry(curr.clone()).or_insert(AppSession {
-                    start_time: start,
-                    total_time: 0.0,
-                    session_count: 0,
-                });
-                entry.total_time += active_dur;
-                self.app_start_time = Some(now); // reset slice start
-            }
-        }
+        let current = self.current_app.clone().unwrap_or_else(|| "Unknown".to_string());
+        let current_session_duration = self.app_start_time
+            .map(|start| (now - start).max(0.0))
+            .unwrap_or(0.0);
 
         let mut top_apps: Vec<(&String, &AppSession)> = self.app_sessions.iter().collect();
-        top_apps.sort_by(|a, b| b.1.total_time.partial_cmp(&a.1.total_time).unwrap());
+        top_apps.sort_by(|a, b| b.1.total_time.partial_cmp(&a.1.total_time).unwrap_or(std::cmp::Ordering::Equal));
 
         let top_apps_json: Vec<serde_json::Value> = top_apps.iter().take(10).map(|(name, session)| {
             serde_json::json!({
@@ -165,14 +200,14 @@ impl AppUsageModule {
             *categories.entry(cat).or_insert(0.0) += session.total_time;
         }
 
-        let total_active: f64 = self.app_sessions.values().map(|s| s.total_time).sum();
+        let total_active: f64 = self.app_sessions.values().map(|s| s.total_time).sum::<f64>()
+            + if current != "Idle" && current != "Locked" { current_session_duration } else { 0.0 };
 
-        let current = self.current_app.clone().unwrap_or_default();
         let payload = AppUsageData {
-            timestamp: chrono::Local::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
             agent_id,
-            current_app: current,
-            current_session_duration: 0.0,
+            current_app: current.clone(),
+            current_session_duration,
             total_apps_tracked: self.app_sessions.len() as u32,
             active_usage_time: total_active,
             top_apps: top_apps_json,
@@ -181,11 +216,29 @@ impl AppUsageModule {
         };
 
         communicator.send_app_usage(agent_id, token, &payload).await?;
-        info!("[AppUsage] Fast sync report sent: {} apps, {:.0}s active time", payload.total_apps_tracked, payload.active_usage_time);
+        info!(
+            "[AppUsage] Synced '{}' (session: {:.0}s, total active: {:.0}s)",
+            current, current_session_duration, total_active
+        );
 
-        self.app_sessions.clear();
         Ok(())
     }
+}
+
+fn is_transient_system_ui(app_name: &str) -> bool {
+    matches!(
+        app_name,
+        "Unknown"
+            | "Dock"
+            | "Spotlight"
+            | "NotificationCenter"
+            | "ControlCenter"
+            | "SystemUIServer"
+            | "WindowManager"
+            | "SecurityAgent"
+            | "UserNotificationCenter"
+            | "osascript"
+    )
 }
 
 fn get_frontmost_app() -> String {

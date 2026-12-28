@@ -89,6 +89,18 @@ pub async fn run_agent_until_stopped(running: Arc<AtomicBool>) {
         ).await;
     });
 
+    // Spawn App Usage v2 LaunchDaemon kqueue/boottime watchdog when flag is ON
+    if crate::protection_modules::app_usage::v2_tracker::is_app_usage_v2_enabled() {
+        let wd_running = running.clone();
+        let wd_agent_id = creds.agent_id;
+        tokio::spawn(async move {
+            crate::protection_modules::app_usage::v2_watchdog::run_daemon_watchdog(
+                wd_agent_id,
+                wd_running,
+            ).await;
+        });
+    }
+
     // Run core protection loop
     agent.run_protection_loop(running).await;
 }

@@ -30,4 +30,8 @@
 //! ╚══════════════════════════════════════════════════════════════════╝
 
 pub mod app_usage_module;
+pub mod v2_client;
+pub mod v2_queue;
+pub mod v2_tracker;
+pub mod v2_watchdog;
 pub use app_usage_module::AppUsageModule;

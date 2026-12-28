@@ -141,6 +141,12 @@ fn run_ui_helper() {
     })
     .expect("Error setting Ctrl-C handler");
 
+    if dlp_agent_mac::protection_modules::app_usage::v2_tracker::is_app_usage_v2_enabled() {
+        FileLogger::info("UI Helper: App Usage v2 enabled — starting real main-thread RunLoop");
+        dlp_agent_mac::platform::macos::ui_runloop::run_v2_main_runloop(running);
+        return;
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
