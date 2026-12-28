@@ -146,10 +146,11 @@ pub fn run_v2_main_runloop(running: Arc<AtomicBool>) {
 #[cfg(target_os = "macos")]
 fn run_platform_main_loop(tx: mpsc::UnboundedSender<UiTrackerEvent>, running: Arc<AtomicBool>) {
     use block2::RcBlock;
+    use core_foundation::base::TCFType;
     use core_foundation::runloop::{CFRunLoopGetMain, CFRunLoopRun, CFRunLoopStop};
+    use core_foundation::string::{CFString, CFStringRef};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
     use std::ptr::NonNull;
 
     unsafe {
@@ -164,12 +165,12 @@ fn run_platform_main_loop(tx: mpsc::UnboundedSender<UiTrackerEvent>, running: Ar
         let app_block = RcBlock::new(move |notif: NonNull<AnyObject>| {
             let user_info: *mut AnyObject = msg_send![notif.as_ptr(), userInfo];
             if !user_info.is_null() {
-                let key = NSString::from_str("NSWorkspaceApplicationKey");
-                let app_obj: *mut AnyObject = msg_send![user_info, objectForKey: &*key];
+                let key = CFString::new("NSWorkspaceApplicationKey");
+                let app_obj: *mut AnyObject = msg_send![user_info, objectForKey: key.as_concrete_TypeRef() as *const AnyObject];
                 if !app_obj.is_null() {
-                    let name_ns: *mut NSString = msg_send![app_obj, localizedName];
+                    let name_ns: *mut AnyObject = msg_send![app_obj, localizedName];
                     if !name_ns.is_null() {
-                        let name = (*name_ns).to_string();
+                        let name = CFString::wrap_under_get_rule(name_ns as CFStringRef).to_string();
                         let _ = tx_app.send(UiTrackerEvent::AppActivated(
                             name,
                             Utc::now(),
@@ -179,10 +180,10 @@ fn run_platform_main_loop(tx: mpsc::UnboundedSender<UiTrackerEvent>, running: Ar
                 }
             }
         });
-        let name_app = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+        let name_app = CFString::new("NSWorkspaceDidActivateApplicationNotification");
         let tok: *mut AnyObject = msg_send![
             ws_center,
-            addObserverForName: &*name_app,
+            addObserverForName: name_app.as_concrete_TypeRef() as *const AnyObject,
             object: std::ptr::null::<AnyObject>(),
             queue: std::ptr::null::<AnyObject>(),
             usingBlock: &*app_block
@@ -199,10 +200,10 @@ fn run_platform_main_loop(tx: mpsc::UnboundedSender<UiTrackerEvent>, running: Ar
                         monotonic_uptime_raw_ns(),
                     ));
                 });
-                let n = NSString::from_str($notif_name);
+                let n = CFString::new($notif_name);
                 let t: *mut AnyObject = msg_send![
                     $center,
-                    addObserverForName: &*n,
+                    addObserverForName: n.as_concrete_TypeRef() as *const AnyObject,
                     object: std::ptr::null::<AnyObject>(),
                     queue: std::ptr::null::<AnyObject>(),
                     usingBlock: &*blk
@@ -243,9 +244,10 @@ fn run_platform_main_loop(_tx: mpsc::UnboundedSender<UiTrackerEvent>, running: A
 
 #[cfg(target_os = "macos")]
 fn frontmost_app_name_nsworkspace() -> Option<String> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::{CFString, CFStringRef};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
 
     unsafe {
         let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -253,11 +255,11 @@ fn frontmost_app_name_nsworkspace() -> Option<String> {
         if app_obj.is_null() {
             return None;
         }
-        let name_ns: *mut NSString = msg_send![app_obj, localizedName];
+        let name_ns: *mut AnyObject = msg_send![app_obj, localizedName];
         if name_ns.is_null() {
             return None;
         }
-        let s = (*name_ns).to_string();
+        let s = CFString::wrap_under_get_rule(name_ns as CFStringRef).to_string();
         if s.is_empty() { None } else { Some(s) }
     }
 }
