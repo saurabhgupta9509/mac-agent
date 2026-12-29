@@ -346,6 +346,9 @@ fn apply_macos_protection(path: &str, pol: &OperationPolicy) {
         return;
     }
 
+    // Clear previous DLP ACLs/flags first so individual operations compose cleanly
+    release_macos_protection(path);
+
     if pol.read_blocked {
         let _ = Command::new("chmod").args(["-R", "000", path]).output();
         let _ = Command::new("chflags").args(["-R", "uchg,schg", path]).output();
@@ -353,18 +356,29 @@ fn apply_macos_protection(path: &str, pol: &OperationPolicy) {
         return;
     }
 
+    // Granular macOS APFS/HFS+ ACLs (`chmod +a`) allow independent single-operation blocking:
+    // 1. WRITE only: denies write/append while keeping read, delete, create working.
     if pol.write_blocked {
-        let _ = Command::new("chmod").args(["-R", "a-w", path]).output();
-        info!("[FileProtection] 🔒 Applied WRITE-BLOCK / READONLY (chmod a-w): {}", path);
+        let _ = Command::new("chmod")
+            .args(["-R", "+a", "everyone deny write,append", path])
+            .output();
+        info!("[FileProtection] 🔒 Applied WRITE-BLOCK (ACL deny write,append): {}", path);
     }
 
+    // 2. CREATE only (folder): denies creating new files/subfolders while existing files stay readable & writable.
+    if pol.create_blocked {
+        let _ = Command::new("chmod")
+            .args(["+a", "everyone deny add_file,add_subdirectory", path])
+            .output();
+        info!("[FileProtection] 🔒 Applied CREATE-BLOCK on folder (ACL deny add_file,add_subdirectory): {}", path);
+    }
+
+    // 3. DELETE / RENAME: denies delete/delete_child while keeping read & write (editing existing files) working.
     if pol.delete_blocked || pol.rename_blocked {
-        let _ = Command::new("chflags").args(["-R", "uchg,schg", path]).output();
-        info!("[FileProtection] 🔒 Applied DELETE/RENAME IMMUTABLE (chflags -R uchg,schg): {}", path);
-    } else if pol.create_blocked {
-        // Non-recursive: block creating new files/folders inside this folder while keeping existing files editable
-        let _ = Command::new("chflags").args(["uchg,schg", path]).output();
-        info!("[FileProtection] 🔒 Applied CREATE-BLOCK on folder (chflags uchg,schg): {}", path);
+        let _ = Command::new("chmod")
+            .args(["-R", "+a", "everyone deny delete,delete_child", path])
+            .output();
+        info!("[FileProtection] 🔒 Applied DELETE/RENAME-BLOCK (ACL deny delete,delete_child): {}", path);
     }
 }
 
@@ -373,8 +387,9 @@ fn release_macos_protection(path: &str) {
         return;
     }
     let _ = Command::new("chflags").args(["-R", "nouchg,noschg", path]).output();
+    let _ = Command::new("chmod").args(["-R", "-N", path]).output();
     let _ = Command::new("chmod").args(["-R", "u+rwX,go+rX", path]).output();
-    info!("[FileProtection] 🔓 Released protection flags on: {}", path);
+    info!("[FileProtection] 🔓 Released protection ACLs & flags on: {}", path);
 }
 
 #[async_trait::async_trait]
