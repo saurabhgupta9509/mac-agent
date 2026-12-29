@@ -5,10 +5,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
+use once_cell::sync::Lazy;
 use serde_json::Value;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use crate::core::file_logger::FileLogger;
+
+static GLOBAL_EXPLORER: Lazy<Arc<Mutex<ExplorerTree>>> =
+    Lazy::new(|| Arc::new(Mutex::new(ExplorerTree::new())));
+
+pub fn resolve_node_id_to_path(id: u64) -> Option<String> {
+    GLOBAL_EXPLORER
+        .lock()
+        .get_path(id)
+        .map(|p| p.to_string_lossy().to_string())
+}
 
 pub struct ExplorerTree {
     next_id: u64,
@@ -151,7 +162,7 @@ impl AgentWebSocket {
             server_url.replacen("http://", "ws://", 1)
         };
         let ws_url = format!("{}/agent-ws?agentId={}&token={}", ws_base.trim_end_matches('/'), agent_id, token);
-        let explorer = Arc::new(Mutex::new(ExplorerTree::new()));
+        let explorer = GLOBAL_EXPLORER.clone();
 
         while running.load(Ordering::SeqCst) {
             FileLogger::info(&format!("[AgentWS] Connecting to WebSocket: {}", ws_url));

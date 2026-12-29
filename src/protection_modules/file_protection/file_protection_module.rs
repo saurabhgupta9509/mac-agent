@@ -348,15 +348,23 @@ fn apply_macos_protection(path: &str, pol: &OperationPolicy) {
 
     if pol.read_blocked {
         let _ = Command::new("chmod").args(["-R", "000", path]).output();
-        info!("[FileProtection] 🔒 Applied READ-BLOCK (chmod 000): {}", path);
-    } else if pol.write_blocked {
-        let _ = Command::new("chmod").args(["-R", "a-w", path]).output();
-        info!("[FileProtection] 🔒 Applied WRITE-BLOCK (chmod a-w): {}", path);
+        let _ = Command::new("chflags").args(["-R", "uchg,schg", path]).output();
+        info!("[FileProtection] 🔒 Applied READ-ALL BLOCK (chmod 000 + chflags uchg,schg): {}", path);
+        return;
     }
 
-    if pol.delete_blocked || pol.rename_blocked || pol.create_blocked {
+    if pol.write_blocked {
+        let _ = Command::new("chmod").args(["-R", "a-w", path]).output();
+        info!("[FileProtection] 🔒 Applied WRITE-BLOCK / READONLY (chmod a-w): {}", path);
+    }
+
+    if pol.delete_blocked || pol.rename_blocked {
         let _ = Command::new("chflags").args(["-R", "uchg,schg", path]).output();
-        info!("[FileProtection] 🔒 Applied IMMUTABLE (chflags uchg,schg): {}", path);
+        info!("[FileProtection] 🔒 Applied DELETE/RENAME IMMUTABLE (chflags -R uchg,schg): {}", path);
+    } else if pol.create_blocked {
+        // Non-recursive: block creating new files/folders inside this folder while keeping existing files editable
+        let _ = Command::new("chflags").args(["uchg,schg", path]).output();
+        info!("[FileProtection] 🔒 Applied CREATE-BLOCK on folder (chflags uchg,schg): {}", path);
     }
 }
 
