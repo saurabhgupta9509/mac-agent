@@ -1,7 +1,8 @@
 #!/bin/bash
 # preinstall.sh — Pre-installation checks for DLP Agent .pkg
 #
-# Checks macOS version, SIP status, and unloads any existing service.
+# Checks macOS version, prompts user if DLP Agent is already running (Windows-style),
+# unloads existing services, and wipes old credentials for a fresh install.
 
 set -e
 
@@ -14,6 +15,30 @@ if [ "$OS_VERSION" -lt "$MIN_MACOS" ]; then
     exit 1
 fi
 echo "[preinstall] ✅ macOS version OK: $(sw_vers -productVersion)"
+
+# Check if DLP Agent is already running and prompt user to stop & overwrite
+if pgrep -x "dlp-agent" >/dev/null 2>&1 || [ -f "/Library/DLPAgent/dlp-agent" ]; then
+    CONSOLE_USER=$(echo "show State:/Users/ConsoleUser" | scutil 2>/dev/null | awk '/Name :/ && !/loginwindow/ { print $3 }')
+    if [ -z "$CONSOLE_USER" ]; then
+        CONSOLE_USER=$(stat -f "%Su" /dev/console 2>/dev/null || echo "")
+    fi
+    CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")
+
+    if [ -n "$CONSOLE_UID" ] && [ "$CONSOLE_UID" -gt 500 ]; then
+        echo "[preinstall] Existing DLP Agent detected. Asking user confirmation..."
+        if ! launchctl asuser "$CONSOLE_UID" osascript -e 'tell application "Finder"
+            activate
+            display dialog "DLP Security Agent is already running on this Mac.\n\nDo you want to stop the running agent, remove old data, and perform a fresh installation?" with title "DLP Agent Already Running" buttons {"Cancel", "Stop & Reinstall"} default button "Stop & Reinstall" with icon caution
+        end tell' >/dev/null 2>&1; then
+            echo "[preinstall] ❌ Installation cancelled by user."
+            exit 1
+        fi
+    fi
+fi
+
+# Authorize clean shutdown for upgrade
+mkdir -p "/Library/Application Support/DLPAgent"
+echo "authorized" > "/Library/Application Support/DLPAgent/stop_authorized"
 
 echo "[preinstall] Stopping and unloading existing services if present..."
 DAEMON_PLIST="/Library/LaunchDaemons/com.dlpagent.daemon.plist"

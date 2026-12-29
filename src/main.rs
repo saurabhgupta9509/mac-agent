@@ -167,23 +167,79 @@ fn run_ui_helper() {
 }
 
 fn launch_stop_verification_ui() {
-    let app_path = "/Applications/DLPAgent.app/Contents/MacOS/dlp-ui";
-    let _ = std::process::Command::new(app_path)
+    let _ = std::process::Command::new("/Library/DLPAgent/dlp-agent")
         .arg("--verify-stop")
         .spawn();
 }
 
 fn launch_start_verification_ui() {
-    let app_path = "/Applications/DLPAgent.app/Contents/MacOS/dlp-ui";
-    let _ = std::process::Command::new(app_path)
+    let _ = std::process::Command::new("/Library/DLPAgent/dlp-agent")
         .arg("--verify-start")
         .spawn();
 }
 
 fn run_stop_verification_ui() {
-    FileLogger::info("Stop verification UI placeholder");
+    submit_admin_state_request(true);
 }
 
 fn run_start_verification_ui() {
-    FileLogger::info("Start verification UI placeholder");
+    submit_admin_state_request(false);
+}
+
+fn submit_admin_state_request(is_stop: bool) {
+    let action_label = if is_stop { "Stop" } else { "Start" };
+    let prompt_script = format!(
+        r#"tell application "Finder"
+            activate
+            set rText to text returned of (display dialog "Enter reason to {} DLP Security Agent (requires Admin approval):" default answer "Maintenance" with title "DLP Agent {} Request" buttons {{"Cancel", "Submit Request"}} default button "Submit Request" with icon caution)
+            return rText
+        end tell"#,
+        action_label.to_lowercase(),
+        action_label
+    );
+
+    let out = std::process::Command::new("osascript")
+        .args(["-e", &prompt_script])
+        .output();
+
+    let Ok(o) = out else { return; };
+    if !o.status.success() {
+        FileLogger::info(&format!("[VerifyUI] {} request cancelled by user", action_label));
+        return;
+    }
+    let reason = String::from_utf8_lossy(&o.stdout).trim().to_string();
+
+    if let Ok(creds) = dlp_agent_mac::core::credential_store::CredentialStore::load() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to build VerifyUI runtime");
+        let comm = dlp_agent_mac::core::communication::ServerCommunicator::new(creds.server_url);
+        let token = creds.token.unwrap_or_default();
+        let res = rt.block_on(async {
+            if is_stop {
+                comm.send_stop_request(creds.agent_id, &token, &reason).await
+            } else {
+                comm.send_start_request(creds.agent_id, &token, &reason).await
+            }
+        });
+
+        let msg = match res {
+            Ok(_) => format!(
+                "{} request submitted to Admin.\n\nThe agent will {} automatically once approved on the dashboard.",
+                action_label,
+                action_label.to_lowercase()
+            ),
+            Err(e) => format!("Failed to submit {} request: {}", action_label.to_lowercase(), e),
+        };
+        let ack_script = format!(
+            r#"tell application "Finder"
+                activate
+                display dialog "{}" with title "DLP Agent {} Request" buttons {{"OK"}} default button "OK" with icon note
+            end tell"#,
+            msg.replace('"', "\\\""),
+            action_label
+        );
+        let _ = std::process::Command::new("osascript").args(["-e", &ack_script]).output();
+    }
 }

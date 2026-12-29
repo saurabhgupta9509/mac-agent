@@ -356,4 +356,48 @@ impl ServerCommunicator {
 
         Ok(resp.status().is_success())
     }
+
+    /// Request admin approval to stop the DLP Agent (`POST /api/agent/{agentId}/stop-request`)
+    pub async fn send_stop_request(
+        &self,
+        agent_id: u64,
+        token: &str,
+        reason: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/{}/stop-request", self.base_url, agent_id);
+        let payload = serde_json::json!({ "reason": reason });
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .json(&payload)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Stop request failed: HTTP {}", resp.status()).into());
+        }
+        Ok(())
+    }
+
+    /// Request admin approval to start/resume the DLP Agent (`POST /api/agent/{agentId}/start-request`)
+    pub async fn send_start_request(
+        &self,
+        agent_id: u64,
+        token: &str,
+        reason: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/{}/start-request", self.base_url, agent_id);
+        let payload = serde_json::json!({ "reason": reason, "action": "start" });
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .json(&payload)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Start request failed: HTTP {}", resp.status()).into());
+        }
+        Ok(())
+    }
 }

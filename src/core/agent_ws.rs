@@ -242,11 +242,39 @@ impl AgentWebSocket {
         let request_id = msg.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
         let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
 
-        if request_id.is_empty() {
-            return;
-        }
-
         let resp = match req_type {
+            "STOP_AGENT" | "STOP_SERVICE" | "STOP" | "APPROVE_STOP" | "STOP_APPROVED" => {
+                FileLogger::warn("[AgentWS] 🛑 Admin approved STOP_AGENT! Unlocking protected files & shutting down...");
+                let _ = std::fs::create_dir_all("/Library/Application Support/DLPAgent");
+                let _ = std::fs::write("/Library/Application Support/DLPAgent/admin_stopped", "stopped_by_admin");
+                let _ = std::fs::write("/Library/Application Support/DLPAgent/stop_authorized", "authorized");
+                crate::protection_modules::file_protection::file_protection_module::FileProtectionModule::unlock_all_protected_files();
+                if !request_id.is_empty() {
+                    let ack = serde_json::json!({
+                        "type": format!("{}_RESPONSE", req_type),
+                        "requestId": request_id,
+                        "success": true,
+                        "data": { "status": "STOPPING" }
+                    });
+                    let _ = write.send(Message::Text(ack.to_string().into())).await;
+                }
+                std::process::exit(0);
+            }
+            "START_AGENT" | "START_SERVICE" | "APPROVE_START" | "START_APPROVED" => {
+                FileLogger::info("[AgentWS] ▶️ Admin approved START_AGENT! Authorizing resume...");
+                let _ = std::fs::create_dir_all("/Library/Application Support/DLPAgent");
+                let _ = std::fs::remove_file("/Library/Application Support/DLPAgent/admin_stopped");
+                let _ = std::fs::write("/Library/Application Support/DLPAgent/start_authorized", "authorized");
+                if request_id.is_empty() {
+                    return;
+                }
+                serde_json::json!({
+                    "type": format!("{}_RESPONSE", req_type),
+                    "requestId": request_id,
+                    "success": true,
+                    "data": { "status": "STARTED" }
+                })
+            }
             "EXPLORER_GET_DRIVES" => {
                 serde_json::json!({
                     "type": "EXPLORER_GET_DRIVES_RESPONSE",
@@ -318,6 +346,9 @@ impl AgentWebSocket {
             }
         };
 
+        if request_id.is_empty() {
+            return;
+        }
         let _ = write.send(Message::Text(resp.to_string().into())).await;
     }
 }
