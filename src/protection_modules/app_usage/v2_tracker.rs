@@ -25,7 +25,7 @@ pub const IDLE_THRESHOLD_SECS: f64 = 300.0; // 5 minutes
 pub const CHECKPOINT_INTERVAL_SECS: u64 = 15;
 pub const SAFETY_CHECK_INTERVAL_SECS: u64 = 5;
 
-/// Feature flag for App Usage v2. Default OFF.
+/// Feature flag for App Usage v2. Default ON (rollback via `DLP_APP_USAGE_V2=0`).
 pub fn is_app_usage_v2_enabled() -> bool {
     if let Ok(val) = std::env::var("DLP_APP_USAGE_V2") {
         let v = val.trim().to_ascii_lowercase();
@@ -36,7 +36,10 @@ pub fn is_app_usage_v2_enabled() -> bool {
             return false;
         }
     }
-    std::path::Path::new(APP_USAGE_V2_FLAG_PATH).exists()
+    if std::path::Path::new("/Library/Application Support/DLPAgent/app_usage_v2.disable").exists() {
+        return false;
+    }
+    true
 }
 
 /// Format UTC timestamp as ISO-8601 with trailing `Z`.
