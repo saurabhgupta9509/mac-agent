@@ -15,6 +15,8 @@ use std::any::Any;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use log::{error, info, warn};
 use regex::Regex;
@@ -39,9 +41,10 @@ pub struct PiiViolation {
 pub struct SecurityMonitorModule {
     pub agent_id: u64,
     pub last_screenshot_time: u64,
-    pub violation_count: u32,
+    pub violation_count: Arc<AtomicU32>,
     pub screenshots_dir: PathBuf,
     was_enabled: bool,
+    ocr_busy: Arc<AtomicBool>,
 }
 
 impl SecurityMonitorModule {
@@ -51,9 +54,10 @@ impl SecurityMonitorModule {
         SecurityMonitorModule {
             agent_id,
             last_screenshot_time: 0,
-            violation_count: 0,
+            violation_count: Arc::new(AtomicU32::new(0)),
             screenshots_dir: dir,
             was_enabled: false,
+            ocr_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -76,7 +80,7 @@ impl SecurityMonitorModule {
                     "trend_color": "gray",
                     "last_screenshot_time": chrono::Utc::now().to_rfc3339(),
                     "threat_score": 0.0,
-                    "violations_last_24h": self.violation_count,
+                    "violations_last_24h": self.violation_count.load(Ordering::Relaxed),
                     "agent_hostname": whoami::devicename(),
                     "username": whoami::username(),
                 });
@@ -94,120 +98,161 @@ impl SecurityMonitorModule {
         if now.saturating_sub(self.last_screenshot_time) < SCREENSHOT_INTERVAL_SECS {
             return Ok(());
         }
+
+        // Non-blocking guard: never stall AgentCore's 2s module loop if previous OCR frame is still processing
+        if self.ocr_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Ok(());
+        }
         self.last_screenshot_time = now;
 
-        // ── STEP 1: Silent Screenshot Capture ────────────────────────────────
-        let file_name = format!("screen_{}.png", now);
-        let screenshot_path = self.screenshots_dir.join(&file_name);
+        let busy_flag = self.ocr_busy.clone();
+        let violation_counter = self.violation_count.clone();
+        let screenshots_dir = self.screenshots_dir.clone();
+        let comm = communicator.clone();
+        let tok = token.to_string();
 
-        let captured = capture_screenshot_macos(&screenshot_path)?;
-        if !captured {
-            return Ok(());
-        }
-
-        let img_bytes = std::fs::read(&screenshot_path).unwrap_or_default();
-        if img_bytes.is_empty() {
-            let _ = std::fs::remove_file(&screenshot_path);
-            return Ok(());
-        }
-
-        // ── STEP 2: Native Apple Vision OCR (with Tesseract fallback) ────────
-        let ocr_text = run_ocr_on_image(&screenshot_path);
-
-        // ── STEP 3: High-Accuracy PII Rule Engine ────────────────────────────
-        let violations = scan_text_for_violations(&ocr_text);
-        let threat_score = compute_threat_score(&violations);
-
-        // ── STEP 4: Upload Screenshot & Post Live + Status to OcrAgentController ──
-        let azure_path = communicator
-            .upload_ocr_screenshot(agent_id, token, img_bytes.clone(), &file_name)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| screenshot_path.to_string_lossy().to_string());
-
-        let now_iso = chrono::Utc::now().to_rfc3339();
-        let primary_context = violations
-            .first()
-            .map(|v| v.rule_type.clone())
-            .unwrap_or_else(|| "GENERAL".to_string());
-
-        let live_payload = serde_json::json!({
-            "agent_id": agent_id,
-            "timestamp": now_iso,
-            "screenshot_path": azure_path,
-            "extracted_text": &ocr_text[..ocr_text.len().min(4000)],
-            "content_type": if violations.is_empty() { "NORMAL" } else { "SENSITIVE_PII" },
-            "language": "en",
-            "readability_score": if ocr_text.trim().is_empty() { 0.0 } else { 0.92 },
-            "threat_score": threat_score,
-            "violation_count": violations.len(),
-            "primary_context": primary_context,
-            "active": true,
-        });
-        let _ = communicator.send_ocr_live(token, &live_payload).await;
-
-        let trend_color = if threat_score >= 70.0 {
-            "red"
-        } else if threat_score >= 30.0 {
-            "orange"
-        } else {
-            "green"
-        };
-        let status_payload = serde_json::json!({
-            "agent_id": agent_id,
-            "ocr_enabled": true,
-            "threat_arrow": if violations.is_empty() { "STABLE" } else { "UP" },
-            "trend_color": trend_color,
-            "last_screenshot_time": now_iso,
-            "threat_score": threat_score,
-            "violations_last_24h": self.violation_count + violations.len() as u32,
-            "agent_hostname": whoami::devicename(),
-            "username": whoami::username(),
-        });
-        let _ = communicator.send_ocr_status(token, &status_payload).await;
-
-        // ── STEP 5: Post Violations & Unified Alerts ─────────────────────────
-        if !violations.is_empty() {
-            warn!("[SecurityMonitor] 🚨 {} PII violations detected (score={:.1})", violations.len(), threat_score);
-            self.violation_count += violations.len() as u32;
-
-            for v in &violations {
-                let _ = communicator
-                    .send_ocr_violation(
-                        agent_id,
-                        token,
-                        &v.rule_type,
-                        &v.matched_text,
-                        v.confidence,
-                        threat_score,
-                        &azure_path,
-                        img_bytes.clone(),
-                        &file_name,
-                    )
-                    .await;
+        tokio::spawn(async move {
+            let res = process_ocr_frame(agent_id, &tok, &comm, &screenshots_dir, &violation_counter, now).await;
+            if let Err(e) = res {
+                error!("[SecurityMonitor] Background OCR worker error: {}", e);
             }
+            busy_flag.store(false, Ordering::SeqCst);
+        });
 
-            let alert_summary: Vec<String> = violations
-                .iter()
-                .map(|v| format!("{}: {}", v.rule_type, v.matched_text))
-                .collect();
-            let alert_payload = serde_json::json!({
-                "agentId": agent_id,
-                "agentHostname": whoami::devicename(),
-                "alertType": "OCR_VIOLATION",
-                "description": format!("Sensitive PII detected on screen: {}", alert_summary.join(" | ")),
-                "fileDetails": format!("Screenshot: {}", azure_path),
-                "severity": if threat_score >= 70.0 { "HIGH" } else { "MEDIUM" },
-                "actionTaken": "DETECTED",
-                "platform": "macOS",
-            });
-            let _ = communicator.send_alert(agent_id, token, &alert_payload).await;
-        }
-
-        let _ = std::fs::remove_file(&screenshot_path);
         Ok(())
     }
+}
+
+async fn process_ocr_frame(
+    agent_id: u64,
+    token: &str,
+    communicator: &ServerCommunicator,
+    screenshots_dir: &Path,
+    violation_counter: &AtomicU32,
+    now: u64,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // ── STEP 1: Silent Screenshot Capture (blocking subprocess offloaded) ──
+    let file_name = format!("screen_{}.png", now);
+    let screenshot_path = screenshots_dir.join(&file_name);
+    let capture_path = screenshot_path.clone();
+
+    let captured = tokio::task::spawn_blocking(move || capture_screenshot_macos(&capture_path))
+        .await
+        .map_err(|e| format!("spawn_blocking capture join error: {}", e))??;
+    if !captured {
+        return Ok(());
+    }
+
+    let img_bytes = std::fs::read(&screenshot_path).unwrap_or_default();
+    if img_bytes.is_empty() {
+        let _ = std::fs::remove_file(&screenshot_path);
+        return Ok(());
+    }
+
+    // ── STEP 2: Native Apple Vision OCR (offloaded so async runtime stays responsive) ──
+    let ocr_path = screenshot_path.clone();
+    let ocr_text = tokio::task::spawn_blocking(move || run_ocr_on_image(&ocr_path))
+        .await
+        .unwrap_or_default();
+
+    // ── STEP 3: High-Accuracy PII Rule Engine ────────────────────────────
+    let violations = scan_text_for_violations(&ocr_text);
+    let threat_score = compute_threat_score(&violations);
+
+    // ── STEP 4: Upload Screenshot & Post Live + Status to OcrAgentController ──
+    let azure_path = communicator
+        .upload_ocr_screenshot(agent_id, token, img_bytes.clone(), &file_name)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| screenshot_path.to_string_lossy().to_string());
+
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    let primary_context = violations
+        .first()
+        .map(|v| v.rule_type.clone())
+        .unwrap_or_else(|| "GENERAL".to_string());
+
+    let live_payload = serde_json::json!({
+        "agent_id": agent_id,
+        "timestamp": now_iso,
+        "screenshot_path": azure_path,
+        "extracted_text": &ocr_text[..ocr_text.len().min(4000)],
+        "content_type": if violations.is_empty() { "NORMAL" } else { "SENSITIVE_PII" },
+        "language": "en",
+        "readability_score": if ocr_text.trim().is_empty() { 0.0 } else { 0.92 },
+        "threat_score": threat_score,
+        "violation_count": violations.len(),
+        "primary_context": primary_context,
+        "active": true,
+    });
+    let _ = communicator.send_ocr_live(token, &live_payload).await;
+
+    let new_total_violations = if violations.is_empty() {
+        violation_counter.load(Ordering::Relaxed)
+    } else {
+        violation_counter.fetch_add(violations.len() as u32, Ordering::SeqCst) + violations.len() as u32
+    };
+
+    let trend_color = if threat_score >= 70.0 {
+        "red"
+    } else if threat_score >= 30.0 {
+        "orange"
+    } else {
+        "green"
+    };
+    let status_payload = serde_json::json!({
+        "agent_id": agent_id,
+        "ocr_enabled": true,
+        "threat_arrow": if violations.is_empty() { "STABLE" } else { "UP" },
+        "trend_color": trend_color,
+        "last_screenshot_time": now_iso,
+        "threat_score": threat_score,
+        "violations_last_24h": new_total_violations,
+        "agent_hostname": whoami::devicename(),
+        "username": whoami::username(),
+    });
+    let _ = communicator.send_ocr_status(token, &status_payload).await;
+
+    // ── STEP 5: Post Violations & Unified Alerts ─────────────────────────
+    if !violations.is_empty() {
+        warn!("[SecurityMonitor] 🚨 {} PII violations detected (score={:.1})", violations.len(), threat_score);
+
+        for v in &violations {
+            let _ = communicator
+                .send_ocr_violation(
+                    agent_id,
+                    token,
+                    &v.rule_type,
+                    &v.matched_text,
+                    v.confidence,
+                    threat_score,
+                    &azure_path,
+                    img_bytes.clone(),
+                    &file_name,
+                )
+                .await;
+        }
+
+        let alert_summary: Vec<String> = violations
+            .iter()
+            .map(|v| format!("{}: {}", v.rule_type, v.matched_text))
+            .collect();
+        let alert_payload = serde_json::json!({
+            "agentId": agent_id,
+            "agentHostname": whoami::devicename(),
+            "alertType": "OCR_VIOLATION",
+            "description": format!("Sensitive PII detected on screen: {}", alert_summary.join(" | ")),
+            "fileDetails": format!("Screenshot: {}", azure_path),
+            "severity": if threat_score >= 70.0 { "HIGH" } else { "MEDIUM" },
+            "actionTaken": "DETECTED",
+            "platform": "macOS",
+        });
+        let _ = communicator.send_alert(agent_id, token, &alert_payload).await;
+    }
+
+    let _ = std::fs::remove_file(&screenshot_path);
+    Ok(())
 }
 
 /// Silent screenshot capture (`screencapture -x -t png`: no sound, no thumbnail/flash).
