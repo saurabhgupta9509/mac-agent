@@ -54,8 +54,8 @@
                 <key>ScreenCapture</key>
                 <array>
                     <dict>
-                        <key>Allowed</key>
-                        <integer>1</integer>
+                        <key>Authorization</key>
+                        <string>AllowStandardUserToSetSystemService</string>
                         <key>CodeRequirement</key>
                         <string>identifier "dlp-agent"</string>
                         <key>Identifier</key>

@@ -143,16 +143,19 @@ pub fn run_macos_setup_wizard() {
                 .args(["kickstart", "-k", "system/com.dlpagent.daemon"])
                 .output();
 
-            // Automatically open macOS Privacy Settings pane directly (Full Disk Access)
+            // Automatically open macOS Privacy Settings panes directly (Full Disk Access & Screen Recording)
             let _ = Command::new("open")
                 .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                .spawn();
+            let _ = Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
                 .spawn();
 
             // Show success notification and auto-close
             let success_script = format!(
                 r#"tell application "Finder"
                     activate
-                    display dialog "✅ DLP Agent Activated Successfully! \n\nAgent ID: {}\nServer: {}\n\nSystem Settings has opened to Full Disk Access. Please verify 'dlp-agent' is enabled." with title "Activation Complete" buttons {{"Finish"}} default button "Finish" with icon note
+                    display dialog "✅ DLP Agent Activated Successfully! \n\nAgent ID: {}\nServer: {}\n\nSystem Settings has opened to Full Disk Access & Screen Recording. Please verify 'dlp-agent' is enabled in both so you are not prompted again." with title "Activation Complete" buttons {{"Finish"}} default button "Finish" with icon note
                 end tell"#,
                 auth.agent_id, server_url
             );

@@ -400,4 +400,119 @@ impl ServerCommunicator {
         }
         Ok(())
     }
+
+    /// Post OCR status (`POST /api/agent/ocr/status`)
+    pub async fn send_ocr_status(
+        &self,
+        token: &str,
+        status_payload: &serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/ocr/status", self.base_url);
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .json(status_payload)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            FileLogger::warn(&format!("Failed to post OCR status: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Upload OCR screenshot (`POST /api/agent/ocr/screenshot`) and return Azure path if enabled
+    pub async fn upload_ocr_screenshot(
+        &self,
+        agent_id: u64,
+        token: &str,
+        png_bytes: Vec<u8>,
+        file_name: &str,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/ocr/screenshot", self.base_url);
+        let part = reqwest::multipart::Part::bytes(png_bytes)
+            .file_name(file_name.to_string())
+            .mime_str("image/png")?;
+        let form = reqwest::multipart::Form::new()
+            .text("agentId", agent_id.to_string())
+            .part("file", part);
+
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .multipart(form)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(p) = val.pointer("/data/azurePath").and_then(|v| v.as_str()) {
+                return Ok(Some(p.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Post live OCR text & threat score (`POST /api/agent/ocr/live`)
+    pub async fn send_ocr_live(
+        &self,
+        token: &str,
+        live_payload: &serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/ocr/live", self.base_url);
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .json(live_payload)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            FileLogger::warn(&format!("Failed to post OCR live: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Post OCR violation with multipart screenshot (`POST /api/agent/ocr/violation`)
+    pub async fn send_ocr_violation(
+        &self,
+        agent_id: u64,
+        token: &str,
+        rule_type: &str,
+        matched_text: &str,
+        confidence: f32,
+        threat_score: f32,
+        screenshot_path: &str,
+        png_bytes: Vec<u8>,
+        file_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/api/agent/ocr/violation", self.base_url);
+        let part = reqwest::multipart::Part::bytes(png_bytes)
+            .file_name(file_name.to_string())
+            .mime_str("image/png")?;
+
+        let form = reqwest::multipart::Form::new()
+            .text("agentId", agent_id.to_string())
+            .text("timestamp", chrono::Utc::now().to_rfc3339())
+            .text("ruleType", rule_type.to_string())
+            .text("matchedText", matched_text.to_string())
+            .text("confidence", format!("{:.2}", confidence))
+            .text("threatScore", format!("{:.2}", threat_score))
+            .text("contextConfidence", format!("{:.2}", confidence))
+            .text("screenshotPath", screenshot_path.to_string())
+            .part("file", part);
+
+        let resp = self.client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token.trim_start_matches("Bearer ")))
+            .multipart(form)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            FileLogger::warn(&format!("Failed to post OCR violation: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
 }
