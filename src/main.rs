@@ -189,11 +189,9 @@ fn run_start_verification_ui() {
 fn submit_admin_state_request(is_stop: bool) {
     let action_label = if is_stop { "Stop" } else { "Start" };
     let prompt_script = format!(
-        r#"tell application "Finder"
-            activate
-            set rText to text returned of (display dialog "Enter reason to {} DLP Security Agent (requires Admin approval):" default answer "Maintenance" with title "DLP Agent {} Request" buttons {{"Cancel", "Submit Request"}} default button "Submit Request" with icon caution)
-            return rText
-        end tell"#,
+        r#"activate
+        set rText to text returned of (display dialog "Enter reason to {} DLP Security Agent (requires Admin approval):" default answer "Maintenance" with title "DLP Agent {} Request" buttons {{"Cancel", "Submit Request"}} default button "Submit Request" with icon caution)
+        return rText"#,
         action_label.to_lowercase(),
         action_label
     );
@@ -233,10 +231,8 @@ fn submit_admin_state_request(is_stop: bool) {
             Err(e) => format!("Failed to submit {} request: {}", action_label.to_lowercase(), e),
         };
         let ack_script = format!(
-            r#"tell application "Finder"
-                activate
-                display dialog "{}" with title "DLP Agent {} Request" buttons {{"OK"}} default button "OK" with icon note
-            end tell"#,
+            r#"activate
+            display dialog "{}" with title "DLP Agent {} Request" buttons {{"OK"}} default button "OK" with icon note"#,
             msg.replace('"', "\\\""),
             action_label
         );
