@@ -35,15 +35,19 @@ impl CredentialStore {
         Self::path().exists()
     }
 
+    pub fn encode_payload(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let json = serde_json::to_string(self)?;
+        let obfuscated = xor_encrypt_bytes(json.as_bytes());
+        Ok(B64.encode(&obfuscated))
+    }
+
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
         let path = Self::path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let json = serde_json::to_string(self)?;
-        let obfuscated = xor_encrypt_bytes(json.as_bytes());
-        let encoded = B64.encode(&obfuscated);
+        let encoded = self.encode_payload()?;
 
         let mut file = std::fs::OpenOptions::new()
             .write(true)

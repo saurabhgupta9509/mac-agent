@@ -147,10 +147,13 @@ pub fn run_macos_setup_wizard() {
             };
 
             if let Err(e) = store.save() {
-                let err_msg = format!("Failed to save credentials file: {}", e);
-                FileLogger::error(&err_msg);
-                show_error_dialog(&err_msg);
-                return;
+                FileLogger::warn(&format!("[SetupWizard] Direct store.save() failed ({}); attempting privileged save...", e));
+                if let Err(priv_err) = save_creds_with_admin_privileges(&store) {
+                    let err_msg = format!("Failed to save credentials file: {} ({})", e, priv_err);
+                    FileLogger::error(&err_msg);
+                    show_error_dialog(&err_msg);
+                    return;
+                }
             }
 
             // Kickstart background LaunchDaemon
@@ -195,6 +198,34 @@ fn run_osascript(script: &str) -> Option<String> {
         let err = String::from_utf8_lossy(&output.stderr);
         FileLogger::warn(&format!("[SetupWizard] osascript failed: {}", err));
         None
+    }
+}
+
+fn save_creds_with_admin_privileges(store: &CredentialStore) -> Result<(), String> {
+    let encoded = store.encode_payload().map_err(|e| e.to_string())?;
+    let tmp_path = std::env::temp_dir().join(format!("dlp_agent_creds_{}.tmp", std::process::id()));
+    std::fs::write(&tmp_path, encoded.as_bytes()).map_err(|e| e.to_string())?;
+    let tmp_str = tmp_path.to_string_lossy().replace('\'', "'\\''");
+    let dest_dir = "/Library/Application Support/DLPAgent";
+    let dest_file = "/Library/Application Support/DLPAgent/agent.creds";
+    let shell_cmd = format!(
+        "mkdir -p '{}' && mv -f '{}' '{}' && chmod 600 '{}' && launchctl kickstart -k system/com.dlpagent.daemon || true",
+        dest_dir, tmp_str, dest_file, dest_file
+    );
+    let osa = format!(
+        "do shell script \"{}\" with administrator privileges",
+        shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &osa])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&tmp_path);
+    if out.status.success() {
+        FileLogger::info("CredentialStore: credentials saved via administrator privileges");
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 
