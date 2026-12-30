@@ -150,28 +150,10 @@ if [ -f "$INSTALL_DIR/dlp-agent-privacy.mobileconfig" ]; then
 fi
 
 # ── 4. Auto-Launch Setup & Activation Wizard ──────────────────────────────────
-echo "[postinstall] Launching Setup Wizard in active user GUI session..."
-TARGET_USER="$CONSOLE_USER"
-TARGET_UID="$CONSOLE_UID"
-
-if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ] || [ -z "$TARGET_UID" ] || [ "$TARGET_UID" -le 500 ]; then
-    for UDIR in /Users/*; do
-        UNAME=$(basename "$UDIR")
-        if [ "$UNAME" != "Shared" ] && [ "$UNAME" != ".localized" ]; then
-            UID_C=$(id -u "$UNAME" 2>/dev/null || echo 0)
-            if [ "$UID_C" -gt 500 ]; then
-                TARGET_USER="$UNAME"
-                TARGET_UID="$UID_C"
-                break
-            fi
-        fi
-    done
-fi
-
-if [ -n "$TARGET_UID" ] && [ "$TARGET_UID" -gt 500 ]; then
-    echo "[postinstall] Launching setup wizard for user $TARGET_USER (uid $TARGET_UID)..."
-    launchctl asuser "$TARGET_UID" /Library/DLPAgent/dlp-agent --setup >> "$LOG_DIR/setup.log" 2>&1 &
-fi
+# Note: LaunchAgent (com.dlpagent.agent, kickstarted above in user Aqua GUI session)
+# automatically launches the Setup Wizard when agent.creds does not exist.
+# Spawning a second --setup process here caused a race / Installer subprocess kill.
+echo "[postinstall] Setup Wizard will auto-launch via LaunchAgent in user GUI session."
 
 echo "[postinstall] DLP Agent installation complete! ✅"
 

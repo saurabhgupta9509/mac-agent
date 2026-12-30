@@ -21,21 +21,40 @@ pub struct SetupParams {
 }
 
 pub fn run_macos_setup_wizard() {
+    let lock_path = std::path::Path::new("/tmp/dlp-agent-setup.lock");
+    if lock_path.exists() {
+        // Avoid duplicate popups if LaunchAgent and postinstall trigger close together
+        if let Ok(meta) = std::fs::metadata(lock_path) {
+            if let Ok(elapsed) = meta.modified().and_then(|m| m.elapsed().map_err(|_| std::io::ErrorKind::Other.into())) {
+                if elapsed.as_secs() < 120 {
+                    FileLogger::info("[SetupWizard] Setup wizard already active; skipping duplicate launch.");
+                    return;
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(lock_path, format!("{}", std::process::id()));
+    struct LockGuard<'a>(&'a std::path::Path);
+    impl<'a> Drop for LockGuard<'a> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _guard = LockGuard(lock_path);
+
     FileLogger::info("[SetupWizard] Launching native macOS Setup Dialog...");
 
-    // ── AppleScript Native UI Dialogs (Forced to Foreground via Finder) ─────
+    // ── AppleScript Native UI Dialogs (direct osascript activate; no Finder Automation TCC required) ──
     // Step 1: Server URL
     let url_script = r#"
-        tell application "Finder"
-            activate
-            set sUrl to text returned of (display dialog "Enter DLP Central Server URL:" ¬
-                default answer "http://192.168.1.100:8080" ¬
-                with title "DLP Security Agent - Step 1/3" ¬
-                buttons {"Cancel", "Next"} ¬
-                default button "Next" ¬
-                with icon note)
-            return sUrl
-        end tell
+        activate
+        set sUrl to text returned of (display dialog "Enter DLP Central Server URL:" ¬
+            default answer "http://192.168.1.100:8080" ¬
+            with title "DLP Security Agent - Step 1/3" ¬
+            buttons {"Cancel", "Next"} ¬
+            default button "Next" ¬
+            with icon note)
+        return sUrl
     "#;
 
     let server_url = match run_osascript(url_script) {
@@ -48,16 +67,14 @@ pub fn run_macos_setup_wizard() {
 
     // Step 2: Username
     let user_script = r#"
-        tell application "Finder"
-            activate
-            set uName to text returned of (display dialog "Enter Agent / Employee Username:" ¬
-                default answer "" ¬
-                with title "DLP Security Agent - Step 2/3" ¬
-                buttons {"Cancel", "Next"} ¬
-                default button "Next" ¬
-                with icon note)
-            return uName
-        end tell
+        activate
+        set uName to text returned of (display dialog "Enter Agent / Employee Username:" ¬
+            default answer "" ¬
+            with title "DLP Security Agent - Step 2/3" ¬
+            buttons {"Cancel", "Next"} ¬
+            default button "Next" ¬
+            with icon note)
+        return uName
     "#;
 
     let username = match run_osascript(user_script) {
@@ -70,17 +87,15 @@ pub fn run_macos_setup_wizard() {
 
     // Step 3: Password (Hidden Input)
     let pass_script = r#"
-        tell application "Finder"
-            activate
-            set pWord to text returned of (display dialog "Enter Agent Password:" ¬
-                default answer "" ¬
-                with title "DLP Security Agent - Step 3/3" ¬
-                with hidden answer ¬
-                buttons {"Cancel", "Activate Agent"} ¬
-                default button "Activate Agent" ¬
-                with icon caution)
-            return pWord
-        end tell
+        activate
+        set pWord to text returned of (display dialog "Enter Agent Password:" ¬
+            default answer "" ¬
+            with title "DLP Security Agent - Step 3/3" ¬
+            with hidden answer ¬
+            buttons {"Cancel", "Activate Agent"} ¬
+            default button "Activate Agent" ¬
+            with icon caution)
+        return pWord
     "#;
 
     let password = match run_osascript(pass_script) {
@@ -153,10 +168,8 @@ pub fn run_macos_setup_wizard() {
 
             // Show success notification and auto-close
             let success_script = format!(
-                r#"tell application "Finder"
-                    activate
-                    display dialog "✅ DLP Agent Activated Successfully! \n\nAgent ID: {}\nServer: {}\n\nSystem Settings has opened to Full Disk Access & Screen Recording. Please verify 'dlp-agent' is enabled in both so you are not prompted again." with title "Activation Complete" buttons {{"Finish"}} default button "Finish" with icon note
-                end tell"#,
+                r#"activate
+                display dialog "✅ DLP Agent Activated Successfully! \n\nAgent ID: {}\nServer: {}\n\nSystem Settings has opened to Full Disk Access & Screen Recording. Please verify 'dlp-agent' is enabled in both so you are not prompted again." with title "Activation Complete" buttons {{"Finish"}} default button "Finish" with icon note"#,
                 auth.agent_id, server_url
             );
             let _ = run_osascript(&success_script);
@@ -187,10 +200,8 @@ fn run_osascript(script: &str) -> Option<String> {
 
 fn show_error_dialog(msg: &str) {
     let script = format!(
-        r#"tell application "Finder"
-            activate
-            display alert "DLP Setup Error" message "{}" as critical buttons {{"OK"}}
-        end tell"#,
+        r#"activate
+        display alert "DLP Setup Error" message "{}" as critical buttons {{"OK"}}"#,
         msg.replace('"', "\\\"")
     );
     let _ = run_osascript(&script);
