@@ -28,9 +28,45 @@ jobs:
           chmod +x packaging/pkg/build_pkg.sh
           chmod +x packaging/scripts/*.sh
 
+      - name: Import Apple Developer ID Certificates (if configured)
+        if: ${{ secrets.APPLE_APP_P12_BASE64 != '' && secrets.APPLE_INST_P12_BASE64 != '' }}
+        env:
+          APPLE_APP_P12_BASE64: ${{ secrets.APPLE_APP_P12_BASE64 }}
+          APPLE_INST_P12_BASE64: ${{ secrets.APPLE_INST_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain-db
+          KEYCHAIN_PASS="temp-ci-keychain-pass"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          echo "$APPLE_APP_P12_BASE64" | base64 --decode > $RUNNER_TEMP/app.p12
+          echo "$APPLE_INST_P12_BASE64" | base64 --decode > $RUNNER_TEMP/inst.p12
+          security import $RUNNER_TEMP/app.p12 -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security import $RUNNER_TEMP/inst.p12 -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          echo "DEVELOPER_ID=Maximus Tech Private limited (76A3YJ867R)" >> $GITHUB_ENV
+          echo "INSTALLER_IDENTITY=Developer ID Installer: Maximus Tech Private limited (76A3YJ867R)" >> $GITHUB_ENV
+
       - name: Build Universal Package (.pkg)
         run: |
           ./packaging/pkg/build_pkg.sh
+
+      - name: Notarize & Staple .pkg (if Apple ID credentials configured)
+        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' && env.INSTALLER_IDENTITY != '' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || '76A3YJ867R' }}
+        run: |
+          xcrun notarytool submit DLPAgent-1.0.0.pkg \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple DLPAgent-1.0.0.pkg
+          spctl --assess --type install -vv DLPAgent-1.0.0.pkg || true
 
       - name: Upload DLPAgent Installer (.pkg)
         uses: actions/upload-artifact@v4

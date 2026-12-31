@@ -46,7 +46,7 @@ cp packaging/pkg/resources/dlp-agent-privacy.mobileconfig "$STAGING/Library/DLPA
 # Code signing if developer identity is available
 if [ -n "$DEVELOPER_ID" ]; then
     echo "🔏 Signing binary with Developer ID..."
-    codesign --force --deep --sign "Developer ID Application: $DEVELOPER_ID" \
+    codesign --force --deep --timestamp --sign "Developer ID Application: $DEVELOPER_ID" \
         --entitlements platform/macos/entitlements.plist \
         --options runtime \
         "$STAGING/Library/DLPAgent/dlp-agent"
@@ -64,11 +64,21 @@ pkgbuild \
 
 # ── 4. Build Final Branded Distribution Package ───────────────────────────────
 echo "🎨 [5/5] Building Branded Apple Installer Wizard (productbuild)..."
-productbuild \
-    --distribution packaging/pkg/Distribution.xml \
-    --resources packaging/pkg/resources \
-    --package-path . \
-    "$FINAL_PKG"
+if [ -n "$INSTALLER_IDENTITY" ]; then
+    echo "🔏 Signing .pkg with $INSTALLER_IDENTITY..."
+    productbuild \
+        --distribution packaging/pkg/Distribution.xml \
+        --resources packaging/pkg/resources \
+        --package-path . \
+        --sign "$INSTALLER_IDENTITY" \
+        "$FINAL_PKG"
+else
+    productbuild \
+        --distribution packaging/pkg/Distribution.xml \
+        --resources packaging/pkg/resources \
+        --package-path . \
+        "$FINAL_PKG"
+fi
 
 # Cleanup intermediate files
 rm -f "$COMPONENT_PKG"
