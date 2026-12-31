@@ -28,7 +28,7 @@ use crate::protection_modules::ProtectionModule;
 // - Sends keepalive every 30s on same app so backend extends wall-clock session without creating duplicates
 const SAME_APP_HEARTBEAT_SECS: f64 = 30.0;
 const SWITCH_DEBOUNCE_SECS: f64    = 2.0;
-const IDLE_THRESHOLD_SECS: f64     = 60.0;
+const IDLE_THRESHOLD_SECS: f64     = 300.0;
 const MIN_APP_TIME_SECS: f64       = 2.0;
 const IPC_FILE: &str               = "/Library/Application Support/DLPAgent/current_app.txt";
 
@@ -106,6 +106,10 @@ impl AppUsageModule {
         } else {
             raw_app
         };
+
+        if detected_app == "Unknown" {
+            return Ok(());
+        }
 
         // Write IPC state for user UI
         let _ = std::fs::create_dir_all("/Library/Application Support/DLPAgent");
@@ -242,6 +246,31 @@ fn is_transient_system_ui(app_name: &str) -> bool {
 }
 
 fn get_frontmost_app() -> String {
+    // Primary: macOS built-in LaunchServices (`lsappinfo`) — 10x faster than osascript
+    // and requires zero "System Events" Automation TCC permission.
+    if let Ok(front_out) = std::process::Command::new("/usr/bin/lsappinfo")
+        .arg("front")
+        .output()
+    {
+        if front_out.status.success() {
+            let asn = String::from_utf8_lossy(&front_out.stdout).trim().to_string();
+            if !asn.is_empty() {
+                if let Ok(info_out) = std::process::Command::new("/usr/bin/lsappinfo")
+                    .args(["info", "-only", "name", &asn])
+                    .output()
+                {
+                    if info_out.status.success() {
+                        let raw = String::from_utf8_lossy(&info_out.stdout);
+                        if let Some(name) = parse_lsappinfo_name(&raw) {
+                            return name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: osascript System Events
     let output = std::process::Command::new("osascript")
         .arg("-e")
         .arg("tell application \"System Events\" to get name of first application process whose frontmost is true")
@@ -254,6 +283,19 @@ fn get_frontmost_app() -> String {
         }
     }
     "Unknown".to_string()
+}
+
+pub fn parse_lsappinfo_name(raw: &str) -> Option<String> {
+    // lsappinfo info -only name outputs e.g. `"LSDisplayName"="Google Chrome"` or `"CFBundleName"="Terminal"`
+    for line in raw.lines() {
+        if let Some((_, rhs)) = line.split_once('=') {
+            let cleaned = rhs.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() && cleaned != "null" {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn get_idle_time_secs() -> f64 {
@@ -306,4 +348,16 @@ impl ProtectionModule for AppUsageModule {
     fn get_name(&self) -> &str { "AppUsageMonitor" }
     fn as_any(&mut self) -> &mut dyn Any { self }
     fn as_any_mut(&mut self) -> &mut dyn Any { self }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lsappinfo_frontmost_app_name() {
+        let sample = "\"LSDisplayName\"=\"Google Chrome\"\n";
+        assert_eq!(parse_lsappinfo_name(sample), Some("Google Chrome".to_string()));
+        assert_eq!(parse_lsappinfo_name("\"LSDisplayName\"=\"\""), None);
+    }
 }
